@@ -18,6 +18,8 @@
 
 const crypto = require('crypto');
 const fetch = require('node-fetch');
+// Same file as dashboard/payouts/payout-math.js. Copy it over when the math changes.
+const PayoutMath = require('./payout-math');
 
 const BIDPATH_API = process.env.BIDPATH_API || 'https://bid.birdsnestauctions.com/api/graphql';
 const SESSION_HOURS = 10;
@@ -140,6 +142,23 @@ function parseNotes(text) {
   return out;
 }
 
+// Works out the payout estimate on the server, the same way the sale page does, so the
+// dashboard shows it without anyone opening the sale first.
+async function saveEstimate(id, user) {
+  const d = await sheet('read', { tabs: ['Sales', 'Payees', 'Lots', 'Fees', 'Adjustments'], auctionId: String(id) });
+  const sale = d.Sales[0];
+  if (!sale) return null;
+  const r = PayoutMath.compute({ sale, lots: d.Lots, fees: d.Fees, adjustments: d.Adjustments, payees: d.Payees });
+  const want = { soldTotal: r.soldTotal, estPayout: r.payoutTotal, feeTotal: r.feeTotal, checks: r.checks, openCount: r.openCount };
+  if (Object.keys(want).some(k => String(sale[k]) !== String(want[k]))) {
+    await sheet('upsert', { tab: 'Sales', rows: [{ auctionId: sale.auctionId, ...want }], user });
+  }
+  const payeeRows = r.payees.filter(p => String((p.row || {}).payout) !== String(p.payout))
+    .map(p => ({ auctionId: sale.auctionId, payeeKey: p.key, name: p.name, email: p.email, rate: p.rate, payout: p.payout }));
+  if (payeeRows.length) await sheet('upsert', { tab: 'Payees', rows: payeeRows, user });
+  return r.payoutTotal;
+}
+
 async function syncSale(body, sess, key) {
   const id = parseInt(body.auctionId, 10);
   if (!id) throw httpError(400, 'Missing auction id.');
@@ -255,7 +274,9 @@ async function syncSale(body, sess, key) {
   const np = Object.values(newPayees);
   if (np.length) await sheet('upsert', { tab: 'Payees', rows: np, user: sess.u });
 
-  return { synced: lotRows.length, newRefunds: adjRows.filter(r => r.status === 'open').length, neverPaid: adjRows.filter(r => r.reason === 'unpaid').length, invoiceAccess, closed: isClosed };
+  const est = await saveEstimate(id, sess.u);
+
+  return { estPayout: est, synced: lotRows.length, newRefunds: adjRows.filter(r => r.status === 'open').length, neverPaid: adjRows.filter(r => r.reason === 'unpaid').length, invoiceAccess, closed: isClosed };
 }
 
 // ---------- routes ----------
