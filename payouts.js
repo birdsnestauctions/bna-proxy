@@ -84,8 +84,8 @@ async function sheet(op, payload = {}) {
 }
 
 const WRITABLE = {
-  Sales: ['auctionId', 'name', 'presaleName', 'assettraxNo', 'photoDate', 'type', 'clientName', 'clientEmail', 'stage', 'soldTotal', 'estPayout', 'feeTotal', 'checks', 'openCount'],
-  Payees: ['auctionId', 'payeeKey', 'name', 'email', 'rate', 'rateReason', 'payout', 'printed', 'checkNo', 'mailedOn', 'emailed', 'paidAt', 'paidBy'],
+  Sales: ['auctionId', 'name', 'presaleName', 'assettraxNo', 'photoDate', 'type', 'clientName', 'clientEmail', 'stage', 'soldTotal', 'estPayout', 'feeTotal', 'checks', 'openCount', 'needsSetup', 'paidOutside', 'paidOutsideNote'],
+  Payees: ['auctionId', 'payeeKey', 'name', 'email', 'rate', 'rateReason', 'payout', 'printed', 'checkNo', 'mailedOn', 'emailed', 'paidAt', 'paidBy', 'paidOutside'],
   Lots: ['auctionId', 'lotNo', 'gsOverride', 'lotRate', 'payeeOverride', 'note'],
   Fees: ['id', 'auctionId', 'payeeKey', 'kind', 'label', 'qty', 'lotNo', 'itemName', 'minimum', 'amount', 'note', 'addedBy', 'addedAt'],
   Adjustments: ['id', 'auctionId', 'reason', 'text', 'clientPaid', 'highValueOk', 'fix', 'fixDone', 'status', 'decidedBy', 'decidedAt'],
@@ -364,7 +364,25 @@ function register(app, integrationKey) {
       try { const r = await syncSale({ auctionId: x.auctionId }, sess, integrationKey); results.push({ sale: x.name, ...r }); }
       catch (e) { results.push({ sale: x.name, error: e.message }); }
     }
-    return { synced: results.length, results };
+
+    // Add auctions that closed recently and aren't in the portal yet. They come in as estate sales
+    // marked "needs setup" so a person confirms the type and the client before anything is paid.
+    const days = Number(env('PORTAL_AUTOADD_DAYS')) || 14;
+    const since = Date.now() - days * 86400000;
+    const known = new Set(Sales.map(x => String(x.auctionId)));
+    const added = [];
+    const list = await bidpath(`{ auctions(offset: 0, limit: 80, sort: { id: DESC }, filter: { progressStatus: [CLOSED] }) {
+      id info { name isTestAuction } ... on TimedAuction { auctionSchedule { endDate } } } }`, sess.b, integrationKey);
+    for (const a of (list?.data?.auctions || [])) {
+      const end = Date.parse(a.auctionSchedule?.endDate || '');
+      if (a.info.isTestAuction || known.has(String(a.id)) || !(end >= since)) continue;
+      try {
+        const r = await syncSale({ auctionId: a.id, type: 'estate' }, sess, integrationKey);
+        await sheet('upsert', { tab: 'Sales', rows: [{ auctionId: a.id, needsSetup: 'yes' }], user: sess.u });
+        added.push({ sale: a.info.name, ...r });
+      } catch (e) { added.push({ sale: a.info.name, error: e.message }); }
+    }
+    return { synced: results.length, results, added };
   }));
 
   app.post('/payouts/api/missive-draft', wrap(async req => {
