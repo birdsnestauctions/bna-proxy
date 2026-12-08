@@ -264,6 +264,7 @@ function register(app, integrationKey) {
     try { res.json(await fn(req)); }
     catch (e) {
       if (!e.status) console.error('payouts:', e);
+      else console.warn(`payouts ${req.path}: ${e.status} ${e.message}`);
       res.status(e.status || 500).json({ error: e.message || 'Something went wrong.' });
     }
   };
@@ -354,8 +355,10 @@ function register(app, integrationKey) {
     if (!env('PORTAL_CRON_KEY') || req.headers['x-cron-key'] !== env('PORTAL_CRON_KEY')) throw httpError(401, 'Not authorized.');
     if (!env('PORTAL_BIDPATH_USER') || !env('PORTAL_BIDPATH_PASSWORD')) throw httpError(500, 'PORTAL_BIDPATH_USER and PORTAL_BIDPATH_PASSWORD are not set on Render.');
     const m = `mutation { auth { createToken(username: ${JSON.stringify(env('PORTAL_BIDPATH_USER'))}, password: ${JSON.stringify(env('PORTAL_BIDPATH_PASSWORD'))}) { accessToken } } }`;
-    const tok = (await bidpath(m, null, integrationKey))?.data?.auth?.createToken?.accessToken;
-    if (!tok) throw httpError(502, 'BidPath did not accept the portal login.');
+    const login = await bidpath(m, null, integrationKey);
+    const tok = login?.data?.auth?.createToken?.accessToken;
+    if (!tok) throw httpError(502, `BidPath did not accept the portal login (user ${env('PORTAL_BIDPATH_USER')}): ${(login?.errors || []).map(e => e.message).join('; ') || 'no reason given'}`);
+    console.log('payouts cron: BidPath login OK');
     const sess = { u: 'Morning sync', b: tok };
     const { Sales } = await sheet('read', { tabs: ['Sales'] });
     const due = Sales.filter(x => /^\d+$/.test(String(x.auctionId)) && x.stage !== 'paid');
@@ -382,6 +385,7 @@ function register(app, integrationKey) {
         added.push({ sale: a.info.name, ...r });
       } catch (e) { added.push({ sale: a.info.name, error: e.message }); }
     }
+    console.log(`payouts cron: refreshed ${results.length}, added ${added.length}`, JSON.stringify({ results, added }).slice(0, 2000));
     return { synced: results.length, results, added };
   }));
 
